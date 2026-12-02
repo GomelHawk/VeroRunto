@@ -19,6 +19,12 @@ reply. **Run** asks you first, then runs the command through Claude Code's own t
 your usual permission rules apply, and hands the output back to Claude. **Copy** puts the
 command on your clipboard for any other window. Two clicks, no typing.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/GomelHawk/VeroRunto/main/assets/promo.png"
+       alt="VeroRunto at work in Claude Code"
+       width="840">
+</p>
+
 ## What you get
 
 Before:
