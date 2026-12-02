@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { MAX_COMMANDS, blockHash, isPlaceable, joinAll, joinerOf, parseBlock, runLog } from '../hooks/commands'
+import { MAX_COMMANDS, blockHash, hasHidden, isPlaceable, joinAll, joinerOf, parseBlock, runLog } from '../hooks/commands'
 import type { Command, Parsed } from '../hooks/commands'
 
 // The parser's table: which text is a command, which is not, and how a block is laid
@@ -155,6 +155,11 @@ describe('limits', () => {
     expect(parseBlock('! echo \u0007bell', OFF).layout).toBe('none')
   })
 
+  test('a C1 control takes the button away too', () => {
+    expect(isPlaceable('! echo \u009b2K')).toBe(false)
+    expect(parseBlock('! echo \u0085next', OFF).layout).toBe('none')
+  })
+
   test('a tab is no control character here', () => {
     expect(isPlaceable('! printf "a\tb"')).toBe(true)
   })
@@ -178,6 +183,33 @@ describe('limits', () => {
     expect(parsed.layout).toBe('footer')
     expect(commandsOf(parsed)).toEqual(['! make', '! make test'])
   })
+})
+
+describe('hasHidden', () => {
+  const hidden: [string, string][] = [
+    ['a C0 control', '! echo \u0007'],
+    ['an escape', '! echo \u001b[2K'],
+    ['DEL', '! echo \u007f'],
+    ['a C1 control', '! echo \u009b2K'],
+    ['a zero-width space', '! gh\u200b auth login'],
+    ['a zero-width joiner', '! echo a\u200db'],
+    ['a word joiner', '! echo a\u2060b'],
+    ['a byte order mark', '! \ufeffls'],
+    ['an Arabic letter mark', '! echo a\u061cb'],
+    ['a left-to-right mark', '! echo a\u200eb'],
+    ['a right-to-left override', '! echo a\u202eb'],
+    ['a right-to-left isolate', '! echo a\u2067b\u2069'],
+    ['a soft hyphen (a format character)', '! echo a\u00adb'],
+  ]
+  for (const [name, text] of hidden) {
+    test(`${name} counts`, () => expect(hasHidden(text)).toBe(true))
+  }
+  for (const [name, text] of [
+    ['tab and newline', '! printf "a\tb"\n! ls'],
+    ['plain text and emoji', '! echo caf\u00e9 \u{1f600}'],
+  ] as const) {
+    test(`${name} do not count`, () => expect(hasHidden(text)).toBe(false))
+  }
 })
 
 describe('layout', () => {

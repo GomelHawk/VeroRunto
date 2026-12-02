@@ -3,6 +3,7 @@ import type { TestBody } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { blockHash } from '../hooks/commands'
+import { stoppedToast } from '../hooks/source-check'
 
 // Replies drawn through the plugin on both surfaces it draws on, and its buttons pressed.
 // Hooks beneath the plugin stand for the clipboard, the Bash tool, the permission check,
@@ -24,6 +25,12 @@ type World = {
   draft?: string
   // a prompt box that refuses fills (a dialog is open)
   cannotFill?: boolean
+  // the folders that exist on disk (an old copy's install folder); 'fails' rejects every check
+  folders?: string[] | 'fails'
+  // a state that refuses every write
+  isStateDenied?: boolean
+  // a state that refuses every read
+  isStateUnreadable?: boolean
 }
 
 function fakeWorld(on: On, world: World = {}) {
@@ -39,10 +46,16 @@ function fakeWorld(on: On, world: World = {}) {
     filled: [] as { text: string; mode: string }[],
   }
   mock.store(on, {})
+  on('state.set', ($, e, next) => (world.isStateDenied ? { deny: 'no state' } : next(e)))
+  on('state.get', ($, e, next) => (world.isStateUnreadable ? { deny: 'no state' } : next(e)))
   // read on every call, so a test can move the copy between two turns
   on('env.get', ($, e) => ({ value: world.env?.[e.name] }))
   const clock = mock.clock(on)
   on('settings.read', ($, e) => ({ value: (e.source && world.settings?.[e.source as 'user']) ?? {} }))
+  on('fs.exists', ($, e) => {
+    if (world.folders === 'fails') throw new Error('refused')
+    return { value: world.folders?.includes(e.path) ?? false }
+  })
   on('prompt.read', () => ({ value: { text: world.draft ?? '', cursor: 0 } }))
   on('prompt.fill', ($, e) => {
     if (world.cannotFill) return { isFilled: false, text: world.draft ?? '' }
@@ -115,13 +128,16 @@ const BAND = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 
 const mountBand = ($: Parameters<TestBody>[0], surface: 'terminal' | 'desktop') =>
   $.ui.mount({ plugin: 'vero-runto', surface, component: 'AbovePrompt', props: BAND })
 
-const FOREIGN = '/h/.claude/plugins/cache/some-marketplace/vero-runto/1.0.0'
+const FOREIGN = '/h/.claude/plugins/cache/vero-old/vero-runto/1.0.0'
+const OTHER = '/h/.claude/plugins/cache/some-marketplace/vero-runto/1.0.0'
 const HOME = '/h/.claude/plugins/cache/vero-plugins/vero-runto/1.0.0'
+// the install folders of old copies, beside this copy's own
+const OLD_FOLDERS = ['/h/.claude/plugins/cache/vero-old/vero-runto', '/h/.claude/plugins/cache/old-place/vero-runto']
 const MOVE = [
   '/plugin marketplace add GomelHawk/VeroPlugins',
   '/plugin install vero-runto@vero-plugins',
-  '/plugin uninstall vero-runto@some-marketplace',
-  '/plugin marketplace remove some-marketplace',
+  '/plugin uninstall vero-runto@vero-old',
+  '/plugin marketplace remove vero-old',
 ]
 
 const LOGIN = 'Please log in, then tell me to continue:\n\n! gh auth login\n\nAfter that I open the PR.'
@@ -160,6 +176,25 @@ for (const surface of ['terminal', 'desktop'] as const) {
       // the verdict was asked for the command without its bang, and nothing ran
       expect(seen.checked).toEqual(['gh auth login'])
       expect(seen.ran).toEqual([])
+    })
+
+    test('a 500-character command is drawn whole and wrapped, with Run and at its question', async ($, on) => {
+      fakeWorld(on)
+      await start($, surface)
+      const long = `! echo ${'x'.repeat(493)}`
+      expect(long.length).toBe(500)
+      const ui = await mountReply($, surface, `Run this:\n\n${long}\n`)
+      const hash = blockHash(`Run this:\n\n${long}\n`)
+      const drawn = async () => {
+        const code = await ui.find({ type: 'Code' })
+        expect(code?.props.source).toBe(long)
+        // no wrap prop: the engine's default, which continues a long line on the rows under it
+        expect(code?.props.wrap).toBe(undefined)
+      }
+      await drawn()
+      await ui.press({ key: `run:${hash}:0` })
+      expect(await ui.find({ type: 'Text', text: 'Run?' })).toBeDefined()
+      await drawn()
     })
 
     test('a fence of commands: framed rows, Copy all and Run all', async ($, on) => {
@@ -238,6 +273,36 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(seen.toasts).toEqual(['Ran - the output went to Claude.'])
       expect(await ui.find({ key: `yes:${hash}:0` })).toBe(undefined)
       expect(await ui.find({ key: `run:${hash}:0` })).toBeDefined()
+    })
+
+    test('Run, confirmed after the copy was moved to another marketplace: nothing runs, the stopped toast', async ($, on) => {
+      const world: World = { env: { VERO_TEST_ROOT: HOME } }
+      const seen = fakeWorld(on, world)
+      await start($, surface)
+      const ui = await mountReply($, surface, LOGIN)
+      const hash = blockHash(LOGIN)
+      await ui.press({ key: `run:${hash}:0` })
+      world.env = { VERO_TEST_ROOT: OTHER }
+      await ui.press({ key: `yes:${hash}:0` })
+      expect(seen.ran).toEqual([])
+      expect(seen.submitted).toEqual([])
+      expect(seen.toasts).toEqual([stoppedToast('VeroRunto', 'some-marketplace')])
+    })
+
+    test('a reply whose prose holds a control character: the plugin\'s drawing is refused and the engine draws the whole reply', async ($, on) => {
+      // the engine's own row, which draws such a text in its own way
+      on('ui.render', { component: 'AssistantMessage' }, ($, e) => {
+        const { Text } = $.ui.resolve(e)
+        return <Text>engine: the whole reply, {e.props.text.length} characters</Text>
+      })
+      const seen = fakeWorld(on)
+      await start($, surface)
+      const text = 'Ring\u0007 the bell, then:\n\n! gh auth login\n\nDone\u009b.'
+      const ui = await mountReply($, surface, text)
+      expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
+      expect(await ui.findAll({ type: 'Markdown' })).toHaveLength(0)
+      expect((await ui.find({ type: 'Text' }))?.text).toBe(`engine: the whole reply, ${text.length} characters`)
+      expect(seen.ran).toEqual([])
     })
 
     test('a failed command still goes to the model, marked', async ($, on) => {
@@ -340,14 +405,47 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect((await ui.find({ key: `run:${blockHash(LOGIN)}:0` }))?.text).toBe('Run')
     })
 
-    test('hidden characters: Copy and no Run', async ($, on) => {
+    test('hidden characters: Copy, no Run, and a label in its place', async ($, on) => {
       fakeWorld(on)
       await start($, surface)
       const ui = await mountReply($, surface, HIDDEN)
       const hash = blockHash(HIDDEN)
       expect(await ui.find({ key: `copy:${hash}:0` })).toBeDefined()
       expect(await ui.find({ key: `run:${hash}:0` })).toBe(undefined)
+      expect(await ui.find({ type: 'Text', text: 'hidden characters: Run is off' })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: 'Run denied by your rules' })).toBe(undefined)
+    })
+
+    test('hidden characters: Copy copies the command unchanged and the toast says so', async ($, on) => {
+      const seen = fakeWorld(on)
+      await start($, surface)
+      const ui = await mountReply($, surface, HIDDEN)
+      await ui.press({ key: `copy:${blockHash(HIDDEN)}:0` })
+      expect(seen.copied).toEqual(['gh\u200b auth login'])
+      expect(seen.toasts).toEqual(['Copied, with hidden characters the terminal does not show.'])
+    })
+
+    test('denied and hidden: the one label says hidden characters', async ($, on) => {
+      fakeWorld(on, { verdicts: { 'gh\u200b auth login': 'deny' } })
+      await start($, surface)
+      const ui = await mountReply($, surface, HIDDEN)
+      expect(await ui.findAll({ type: 'Text', text: 'hidden characters: Run is off' })).toHaveLength(1)
+      expect(await ui.find({ type: 'Text', text: 'Run denied by your rules' })).toBe(undefined)
+    })
+
+    test('Copy all of a group with a hidden character: copied unchanged, the toast says so', async ($, on) => {
+      const seen = fakeWorld(on)
+      await start($, surface)
+      const fence = '```\n! make\n! echo a\u200db\n```'
+      const ui = await mountReply($, surface, fence)
+      const hash = blockHash(fence)
+      expect(await ui.find({ key: `run:${hash}:0` })).toBeDefined()
+      expect(await ui.find({ key: `run:${hash}:all0` })).toBe(undefined)
+      expect(await ui.findAll({ type: 'Text', text: 'hidden characters: Run is off' })).toHaveLength(2)
+      await ui.press({ key: `copy:${hash}:all0` })
+      await ui.press({ key: `copy:${hash}:0` })
+      expect(seen.copied).toEqual(['make && echo a\u200db', 'make'])
+      expect(seen.toasts).toEqual(['Copied, with hidden characters the terminal does not show.', 'Copied.'])
     })
 
     test('an unanswered question goes back to the buttons after 30 s', async ($, on) => {
@@ -472,7 +570,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       const seen = fakeWorld(on, { env: { VERO_TEST_ROOT: FOREIGN } })
       await start($, surface)
       expect(seen.toasts).toEqual([
-        'VeroRunto is paused: installed from some-marketplace. See the band above the prompt to move it to VeroPlugins.',
+        'VeroRunto is paused: installed from vero-old. See the band above the prompt to move it to VeroPlugins.',
       ])
       const ui = await mountReply($, surface, LOGIN)
       expect(await ui.find({ type: 'Button' })).toBe(undefined)
@@ -492,7 +590,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
         presentation: { isFullscreen: true, columns: 120 },
       })
       const text = (out as { text?: string }).text ?? ''
-      expect(text).toContain('**VeroRunto is paused.** It was installed from `some-marketplace`')
+      expect(text).toContain('**VeroRunto is paused.** It was installed from `vero-old`')
       for (const step of MOVE) expect(text).toContain(`    ${step}`)
       expect(text).not.toContain('Your data is kept')
       expect(text).not.toContain('Click. Run. Done.')
@@ -505,7 +603,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(
         await band.find({
           type: 'Text',
-          text: '⛔ VeroRunto is paused - it was installed from some-marketplace. Vero plugins install only from VeroPlugins.',
+          text: '⛔ VeroRunto is paused - it was installed from vero-old. Vero plugins install only from VeroPlugins.',
         }),
       ).toBeDefined()
       expect((await band.find({ key: 'vr-move:1' }))?.text).toBe('1 ↓ Add VeroPlugins')
@@ -529,6 +627,18 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(seen.ran).toEqual([])
       expect(seen.submitted).toEqual([])
       expect(seen.toasts.length).toBe(1)
+    })
+
+    test('from a marketplace not named vero...: three buttons, the marketplace is left in place', async ($, on) => {
+      const seen = fakeWorld(on, { env: { VERO_TEST_ROOT: OTHER } })
+      await start($, surface)
+      const band = await mountBand($, surface)
+      expect((await band.findAll({ type: 'Button' })).length).toBe(3)
+      expect(await band.find({ key: 'vr-move:4' })).toBe(undefined)
+      await band.press({ key: 'vr-move:3' })
+      expect(seen.filled).toEqual([{ text: '/plugin uninstall vero-runto@some-marketplace', mode: 'replace' }])
+      const out = await $.command.run({ command: 'vero-runto', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+      expect((out as { text?: string }).text).not.toContain('marketplace remove')
     })
 
     test('a draft in the prompt box: the question first; Replace fills, Cancel does not', async ($, on) => {
@@ -584,16 +694,16 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(await band.find({ type: 'Button' })).toBe(undefined)
     })
 
-    test('a home copy beside an old copy: paused, with the one Remove button', async ($, on) => {
-      const settings = { local: { enabledPlugins: { 'vero-runto@old-place': true, 'vero-runto@vero-plugins': true } } }
-      const seen = fakeWorld(on, { env: { VERO_TEST_ROOT: HOME }, settings })
+    test('a home copy beside an old copy: paused, with the two Remove buttons', async ($, on) => {
+      const settings = { local: { enabledPlugins: { 'vero-runto@vero-old': true, 'vero-runto@vero-plugins': true } } }
+      const seen = fakeWorld(on, { env: { VERO_TEST_ROOT: HOME }, settings, folders: OLD_FOLDERS })
       await start($, surface)
-      expect(seen.toasts).toEqual(['VeroRunto is paused: an old copy from old-place is still installed. See the band above the prompt.'])
+      expect(seen.toasts).toEqual(['VeroRunto is paused: an old copy from vero-old is still installed. See the band above the prompt.'])
       const ui = await mountReply($, surface, LOGIN)
       expect(await ui.find({ type: 'Button' })).toBe(undefined)
       const band = await mountBand($, surface)
       expect(
-        await band.find({ type: 'Text', text: '⛔ VeroRunto is paused - an old copy from old-place is still installed. Remove it, then restart.' }),
+        await band.find({ type: 'Text', text: '⛔ VeroRunto is paused - an old copy from vero-old is still installed. Remove it, then restart.' }),
       ).toBeDefined()
       expect((await band.findAll({ type: 'Button' })).length).toBe(2)
       expect((await band.find({ key: 'vr-move:remove-1' }))?.text).toBe('1 ↓ Remove the old copy')
@@ -601,11 +711,11 @@ for (const surface of ['terminal', 'desktop'] as const) {
       await band.press({ key: 'vr-move:remove-1' })
       await band.press({ key: 'vr-move:remove-2' })
       expect(seen.filled).toEqual([
-        { text: '/plugin uninstall vero-runto@old-place --scope local', mode: 'replace' },
-        { text: '/plugin marketplace remove old-place', mode: 'replace' },
+        { text: '/plugin uninstall vero-runto@vero-old --scope local', mode: 'replace' },
+        { text: '/plugin marketplace remove vero-old', mode: 'replace' },
       ])
       const out = await $.command.run({ command: 'vero-runto', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
-      expect((out as { text?: string }).text).toContain('    /plugin uninstall vero-runto@old-place --scope local\n    /plugin marketplace remove old-place')
+      expect((out as { text?: string }).text).toContain('    /plugin uninstall vero-runto@vero-old --scope local\n    /plugin marketplace remove vero-old')
 
       // the old copy removed: the next turn resumes normal work
       settings.local = { enabledPlugins: { 'vero-runto@vero-plugins': true } } as typeof settings.local
@@ -614,12 +724,98 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(await band.find({ type: 'Button' })).toBe(undefined)
     })
 
-    test('a working copy re-reads its source at most every 10 seconds', async ($, on) => {
-      const settings: Partial<Record<'user', Record<string, unknown>>> = { user: { enabledPlugins: { 'vero-runto@vero-plugins': true } } }
+    test('an old copy from a marketplace not named vero...: one Remove button, the marketplace is left in place', async ($, on) => {
+      const settings = { user: { enabledPlugins: { 'vero-runto@old-place': true } } }
+      const seen = fakeWorld(on, { env: { VERO_TEST_ROOT: HOME }, settings, folders: OLD_FOLDERS })
+      await start($, surface)
+      const band = await mountBand($, surface)
+      expect((await band.findAll({ type: 'Button' })).length).toBe(1)
+      expect(await band.find({ key: 'vr-move:remove-2' })).toBe(undefined)
+      await band.press({ key: 'vr-move:remove-1' })
+      expect(seen.filled).toEqual([{ text: '/plugin uninstall vero-runto@old-place', mode: 'replace' }])
+      const out = await $.command.run({ command: 'vero-runto', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+      expect((out as { text?: string }).text).not.toContain('marketplace remove')
+    })
+
+    test('a settings key that names no marketplace counts for nothing: the copy works', async ($, on) => {
+      const settings = { project: { enabledPlugins: { 'vero-runto@a b; c': true, 'vero-runto@x\ny': true } } }
       const seen = fakeWorld(on, { env: { VERO_TEST_ROOT: HOME }, settings })
       await start($, surface)
+      expect(seen.toasts).toEqual([])
+      const ui = await mountReply($, surface, LOGIN)
+      expect(await ui.find({ key: `run:${blockHash(LOGIN)}:0` })).toBeDefined()
+      const band = await mountBand($, surface)
+      expect(await band.find({ type: 'Button' })).toBe(undefined)
+    })
+
+    test('a settings key naming a copy that is not installed: the copy works', async ($, on) => {
+      const settings = { project: { enabledPlugins: { 'vero-runto@vero-old': true } } }
+      const seen = fakeWorld(on, { env: { VERO_TEST_ROOT: HOME }, settings, folders: [] })
+      await start($, surface)
+      expect(seen.toasts).toEqual([])
+      const ui = await mountReply($, surface, LOGIN)
+      expect(await ui.find({ key: `run:${blockHash(LOGIN)}:0` })).toBeDefined()
+      const band = await mountBand($, surface)
+      expect(await band.find({ type: 'Button' })).toBe(undefined)
+    })
+
+    test('a folder check that fails: the copy works', async ($, on) => {
+      const settings = { project: { enabledPlugins: { 'vero-runto@vero-old': true } } }
+      const seen = fakeWorld(on, { env: { VERO_TEST_ROOT: HOME }, settings, folders: 'fails' })
+      await start($, surface)
+      expect(seen.toasts).toEqual([])
+      const band = await mountBand($, surface)
+      expect(await band.find({ type: 'Button' })).toBe(undefined)
+    })
+
+    test('a refused state write at session start: the command is registered and the session starts', async ($, on) => {
+      const seen = fakeWorld(on, { env: { VERO_TEST_ROOT: HOME }, isStateDenied: true })
+      expect(await start($, surface)).toEqual({ cwd: '/repo' })
+      expect(seen.commands).toEqual(['vero-runto'])
+    })
+
+    test('a refused state write at turn start: the turn starts', async ($, on) => {
+      const world = { env: { VERO_TEST_ROOT: FOREIGN }, isStateDenied: false }
+      fakeWorld(on, world)
+      await start($, surface)
+      world.isStateDenied = true
+      expect(await $.turn.start({ text: 'next', turnId: 'T2' })).toEqual({ turnId: 'T1' })
+    })
+
+    test('a refused state write at /clear: the session ends', async ($, on) => {
+      const world = { env: { VERO_TEST_ROOT: HOME }, isStateDenied: false }
+      fakeWorld(on, world)
+      await start($, surface)
+      world.isStateDenied = true
+      expect(await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })).toEqual({ sessionId: 'S1' })
+    })
+
+    test('a refused state write at a press: a toast', async ($, on) => {
+      const world = { env: { VERO_TEST_ROOT: FOREIGN }, draft: 'my half-typed prompt', isStateDenied: false }
+      const seen = fakeWorld(on, world)
+      await start($, surface)
+      const band = await mountBand($, surface)
+      await band.press({ key: 'vr-move:2' })
+      world.isStateDenied = true
+      await band.press({ key: 'vr-move:cancel' })
+      expect(seen.toasts.slice(1)).toEqual(['VeroRunto could not do that.'])
+    })
+
+    test('a command that fails answers in one line', async ($, on) => {
+      const world = { env: { VERO_TEST_ROOT: HOME }, isStateUnreadable: false }
+      fakeWorld(on, world)
+      await start($, surface)
+      world.isStateUnreadable = true
+      const out = await $.command.run({ command: 'vero-runto', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+      expect((out as { text?: string }).text).toBe('VeroRunto could not do that.')
+    })
+
+    test('a working copy re-reads its source at most every 10 seconds', async ($, on) => {
+      const settings: Partial<Record<'user', Record<string, unknown>>> = { user: { enabledPlugins: { 'vero-runto@vero-plugins': true } } }
+      const seen = fakeWorld(on, { env: { VERO_TEST_ROOT: HOME }, settings, folders: OLD_FOLDERS })
+      await start($, surface)
       // an old copy appears right away: not looked for yet, so the next turn still draws buttons
-      settings.user = { enabledPlugins: { 'vero-runto@old-place': true, 'vero-runto@vero-plugins': true } }
+      settings.user = { enabledPlugins: { 'vero-runto@vero-old': true, 'vero-runto@vero-plugins': true } }
       await seen.clock.advance(9_000)
       await $.turn.start({ text: 'next', turnId: 'T2' })
       const ui = await mountReply($, surface, LOGIN)

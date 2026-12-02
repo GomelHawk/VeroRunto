@@ -71,7 +71,7 @@ In the desktop app, where `/plugin` does not run: click **+** next to the prompt
 To check it took, type `/vero-runto`: it describes the plugin and its options.
 
 **Only from VeroPlugins.** VeroRunto works only when installed from VeroPlugins. A copy
-installed from anywhere else pauses and shows, above the prompt, four buttons that move
+installed from anywhere else pauses and shows, above the prompt, the buttons that move
 it here: press them one after another, pressing Enter after each, then restart Claude
 Code. VeroRunto keeps no data of its own, so nothing is lost on the way.
 
@@ -155,6 +155,11 @@ commands follow it:
 *Run denied by your rules*. One that Claude Code would ask you about has the button, and
 the usual permission dialog opens when you confirm.
 
+**A command holding characters the terminal does not show** (control codes, zero-width or
+right-to-left marks) has no Run button, only Copy and the words *hidden characters: Run
+is off*. Copy puts it on the clipboard as it is, and the toast says it holds hidden
+characters. Copy all says the same when any command of the group holds one.
+
 **A run Claude Code refuses** shows a toast and sends nothing to Claude. In auto mode a
 command no allow rule covers goes to the auto-mode classifier, which judges only what
 Claude itself asked for; a button press gives it nothing to judge, so it refuses:
@@ -194,7 +199,8 @@ skipped.
   the command before you confirm.
 - **What you see is what runs.** The command on the row is exactly what goes to the Bash
   tool - no hidden text, nothing added. A command holding invisible characters (control
-  codes, zero-width or right-to-left marks) gets no Run button.
+  codes, zero-width or right-to-left marks) gets no Run button; Copy copies it as it is
+  and says so.
 - **The output is data, not your words.** What a command printed goes to Claude as the
   plugin's message, labelled as command output, never as something you typed. At most
   10,000 characters of it.

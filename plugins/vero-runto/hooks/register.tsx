@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 
 import type { View } from '../types'
-import { joinAll, joinerOf, parseBlock, refusalToast, runLog } from './commands'
+import { hasHidden, joinAll, joinerOf, parseBlock, refusalToast, runLog } from './commands'
 import type { Command, Group, Joiner, Options, Parsed } from './commands'
 import {
   MOVE_LABELS,
@@ -11,6 +11,7 @@ import {
   REPLACE_QUESTION,
   REPLACE_YES,
   RESTART_NOTE,
+  cacheDirOf,
   fillRefusedToast,
   legacyBand,
   legacyCopies,
@@ -40,9 +41,6 @@ const CONFIRM_MS = 30000
 const MAX_RUN_CHARS = 10000
 // Parsed blocks by text and options: a reply is drawn many times, and parsed once.
 const MAX_CACHED = 200
-// Characters a terminal draws as nothing or that reorder text (controls, zero-width and
-// bidi marks): a command holding one could run other than it reads, so it never runs.
-const HIDDEN_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f]|\p{Cf}/u
 
 const LABEL = {
   copy: 'Copy',
@@ -51,9 +49,11 @@ const LABEL = {
   run: 'Run',
   runAll: 'Run all',
   denied: 'Run denied by your rules',
+  hidden: 'hidden characters: Run is off',
 }
 const TOAST = {
   copied: 'Copied.',
+  hidden: 'Copied, with hidden characters the terminal does not show.',
   ran: 'Ran - the output went to Claude.',
   failed: 'Run failed - the output went to Claude.',
   error: 'VeroRunto could not do that.',
@@ -78,18 +78,24 @@ const reset = ($: EngineInterface) => update($, view, cur => ({ ...INITIAL, sour
 
 async function checkSource($: EngineInterface): Promise<{ source: Source; legacy?: LegacyCopy }> {
   try {
-    let source = sourceOf($.plugin.root)
+    let root = $.plugin.root
+    let source = sourceOf(root)
     if (source.kind === 'dev') {
       // the test seam: only a development copy consults it, so no installed copy can opt out
       const testRoot = await $.env.get('VERO_TEST_ROOT')
-      if (testRoot) source = sourceOf(testRoot)
+      if (testRoot) source = sourceOf((root = testRoot))
     }
     if (source.kind !== 'home') return { source }
     const sources: ScopeSettings[] = []
     for (const scope of ['user', 'project', 'local'] as const) {
       sources.push({ scope, settings: await $.settings.read({ source: scope }).catch(() => undefined) })
     }
-    return { source, legacy: legacyCopies(PLUGIN, sources)[0] }
+    // an old copy counts only when its install folder exists: a settings line alone never pauses
+    for (const legacy of legacyCopies(PLUGIN, sources)) {
+      const dir = cacheDirOf(root, legacy.marketplace, PLUGIN)
+      if (dir !== undefined && (await $.fs.exists(dir).catch(() => false))) return { source, legacy }
+    }
+    return { source }
   } catch {
     return { source: { kind: 'dev' } }
   }
@@ -156,8 +162,6 @@ function parsed(text: string, options: Options): Parsed {
 // The shell command a `! command` stands for: the text after its bang.
 const bodyOf = (command: string) => command.replace(/^!\s*/, '')
 
-const hasHidden = (text: string) => HIDDEN_CHARS.test(text)
-
 async function verdictOf($: EngineInterface, command: string): Promise<Verdict> {
   const hit = verdicts.get(command)
   if (hit) return hit
@@ -180,13 +184,14 @@ function fenceFor(text: string): string {
 }
 
 async function copyCommand($: EngineInterface, target: Target, surface?: RenderSurface) {
-  const copied = await $.ui.copy({ text: bodyOf(target.text), surface })
+  const text = bodyOf(target.text)
+  const copied = await $.ui.copy({ text, surface })
   if (!copied.isCopied) {
     $.ui.toast(`Could not copy (${copied.reason}).`)
     return
   }
   await update($, view, cur => ({ ...cur, copied: target.id }))
-  $.ui.toast(TOAST.copied)
+  $.ui.toast(hasHidden(text) ? TOAST.hidden : TOAST.copied)
 }
 
 async function askRun($: EngineInterface, target: Target) {
@@ -204,6 +209,15 @@ const cancelRun = ($: EngineInterface) => update($, view, cur => ({ ...cur, conf
 async function runNow($: EngineInterface, target: Target) {
   const command = bodyOf(target.text)
   if ((await read($, view)).running !== undefined) return
+  // the press asks again where this copy came from: one stopped since the reply was drawn
+  // runs nothing and says so
+  const { source, legacy } = await refreshSource($, true)
+  if (source.kind === 'foreign' || legacy !== undefined) {
+    await update($, view, cur => ({ ...cur, source, legacy, confirming: undefined }))
+    if (legacy !== undefined) $.ui.toast(legacyToast(DISPLAY, legacy), { timeoutMs: 8000 })
+    else if (source.kind === 'foreign') $.ui.toast(stoppedToast(DISPLAY, source.marketplace), { timeoutMs: 8000 })
+    return
+  }
   await update($, view, cur => ({ ...cur, confirming: undefined, running: target.id }))
   try {
     const res = await $.tool.call({ tool: 'Bash', command })
@@ -260,14 +274,17 @@ export const register: Register = (on, config) => {
     joinWith: joinerOf(config.joinWith),
   }
 
+  // Each step fails quiet: the session starts whatever happens here.
   on('session.start', async ($, e, next) => {
     verdicts.clear()
-    const { source, legacy } = await refreshSource($, true)
-    await update($, view, () => ({ ...INITIAL, source, legacy }))
-    await $.command.register({
-      name: 'vero-runto',
-      description: 'VeroRunto: what it does and its options',
-    })
+    const { source, legacy } = await refreshSource($, true).catch(() => ({ source: INITIAL.source, legacy: undefined }))
+    await update($, view, () => ({ ...INITIAL, source, legacy })).catch(() => undefined)
+    await $.command
+      .register({
+        name: 'vero-runto',
+        description: 'VeroRunto: what it does and its options',
+      })
+      .catch(() => undefined)
     // stopped: the command answers, the band says how to move; nothing else happens
     if (legacy !== undefined) $.ui.toast(legacyToast(DISPLAY, legacy), { timeoutMs: 8000 })
     else if (source.kind === 'foreign') $.ui.toast(stoppedToast(DISPLAY, source.marketplace), { timeoutMs: 8000 })
@@ -277,7 +294,7 @@ export const register: Register = (on, config) => {
   // A /clear ends the conversation with no session.start after it.
   on('session.end', async ($, e, next) => {
     const done = await next(e)
-    await reset($)
+    await reset($).catch(() => undefined)
     return done
   })
 
@@ -286,15 +303,19 @@ export const register: Register = (on, config) => {
   // read again too: an install or uninstall mid-session is picked up here.
   on('turn.start', async ($, e, next) => {
     verdicts.clear()
-    const { source, legacy } = await refreshSource($, false)
-    await update($, view, () => ({ ...INITIAL, source, legacy }))
+    try {
+      const { source, legacy } = await refreshSource($, false)
+      await update($, view, () => ({ ...INITIAL, source, legacy }))
+    } catch {
+      // the turn starts whatever happens here
+    }
     return next(e)
   })
 
   on('command.run', { command: 'vero-runto' }, async ($) => {
     const v = await read($, view)
     return { text: isStopped(v) ? stoppedMessage(v) : statusText(options) }
-  })
+  }).catch(() => ({ text: TOAST.error }))
 
   // The band above the prompt: nothing, unless this copy is stopped. Then the reason and
   // the buttons that put the move commands into the prompt box - the one fill VeroRunto
@@ -347,7 +368,7 @@ export const register: Register = (on, config) => {
         {below}
       </Box>
     )
-  })
+  }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     const v = await read($, view)
@@ -374,10 +395,10 @@ export const register: Register = (on, config) => {
       </Button>
     )
 
-    // The Run control: nothing for hidden characters, a label for a denied command,
+    // The Run control: a label for hidden characters, or else for a denied command,
     // "running…" while a run is on, the question once pressed, else the button.
     const runControl = (target: Target, verdict: Verdict, label: string) => {
-      if (hasHidden(target.text)) return null
+      if (hasHidden(target.text)) return <Text dimColor>{LABEL.hidden}</Text>
       if (verdict === 'deny') return <Text dimColor>{LABEL.denied}</Text>
       if (v.running === target.id) return <Text dimColor>running…</Text>
       if (v.confirming === target.id) {
@@ -400,8 +421,10 @@ export const register: Register = (on, config) => {
       )
     }
 
-    // The buttons keep their width; the command column is the one that truncates. While
-    // the row asks "Run?", the question stands alone.
+    // The buttons keep their width; the command column takes the rest and wraps a long
+    // command onto as many rows as it needs (`Code` wraps unless told `truncate-end`), so
+    // the whole command is on screen beside its Run. While the row asks "Run?", the
+    // question stands alone.
     const controls = (target: Target, verdict: Verdict, isAll: boolean) => (
       <Box flexDirection="row" gap={2} flexShrink={0}>
         {v.confirming !== target.id && copyButton(target, isAll ? LABEL.copyAll : LABEL.copy)}

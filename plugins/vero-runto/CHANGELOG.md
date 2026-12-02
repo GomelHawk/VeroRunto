@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.3 - 2026-12-02
+
+### Changed
+
+- **A command with hidden characters says so.** Where its Run button would be, the row
+  reads *hidden characters: Run is off*, and Copy copies the command as it is with a
+  toast saying it holds characters the terminal does not show. C1 control characters
+  count as hidden too.
+- A copy installed from somewhere else offers to remove the marketplace it came from only
+  when that marketplace holds Vero plugins only.
+
+### Fixed
+
+- A settings line naming a copy that is not installed no longer pauses the plugin.
+- Run on a reply drawn before the plugin paused runs nothing and says it is paused.
+- A session, a turn and `/clear` go on even when Claude Code cannot save the plugin's
+  state; `/vero-runto` is always there.
+
 ## 1.0.2 - 2026-11-24
 
 ### Changed

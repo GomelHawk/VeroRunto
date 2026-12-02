@@ -88,10 +88,16 @@ draws its own tree from `parseBlock()` (cached by text in module memory, 200 ent
 
 Before drawing, every command's permission verdict is asked with `$.tool.check` (no
 dialog, nothing runs; cached by command text, cleared at `session.start` and
-`turn.start`). `deny`, or hidden characters in the command (controls, `\p{Cf}`), means no
-Run button; a denied one reads `Run denied by your rules` in its place (`LABEL.denied`).
+`turn.start`). `deny` (a check that fails counts as one), or hidden characters in the command (`hasHidden()` in
+`hooks/commands.ts`: controls but tab and newline - C0, DEL, C1 - and `\p{Cf}`, the
+zero-width and bidi marks among them), means no Run button; in its place a command with
+hidden characters reads `hidden characters: Run is off` (`LABEL.hidden`), else a denied
+one reads `Run denied by your rules` (`LABEL.denied`). Hidden characters win: one label
+per row. A command holding a control character gets no row at all (`isPlaceable()`): the
+engine refuses to draw one.
 A group's All takes the worst verdict of its commands. The buttons sit in a
-`flexShrink={0}` box so only the command column truncates.
+`flexShrink={0}` box so only the command column narrows; its `Code` has no `wrap`, the
+engine's default, so a long command wraps onto more rows and is never cut.
 
 On the terminal the hook also draws the reply's gutter itself: a `●` when
 `isFirstOfReply`, two blank columns otherwise. The `.catch` on the hook answers `next(e)`,
@@ -104,12 +110,15 @@ between replies.
 
 **Copy.** `$.ui.copy({ text: bodyOf(command), surface: press.surface })` - the command
 without its `!`. Copied → `view.copied = target` (the button reads `✓ Copied`) and a
-toast; not copied → a toast with the engine's reason.
+toast: `TOAST.copied`, or `TOAST.hidden` when the copied text holds hidden characters
+(copied unchanged; a Copy all when any command of the group does); not copied → a toast
+with the engine's reason.
 
 **Run.** `askRun` → `view.confirming = target`; the row becomes `Run? [ Run ] [ Cancel ]`
 and hides its Copy button; a `$.clock.after` drops the question after 30 s; `turn.start`,
 `session.start` and `session.end` reset `view`. `runNow`: refused while another run is on
-(`view.running`); `$.tool.call({ tool: 'Bash', command })`; a `deny` answer → a toast
+(`view.running`); the source checked again (`refreshSource($, true)`), a copy stopped
+since the reply was drawn running nothing and showing the stopped toast; `$.tool.call({ tool: 'Bash', command })`; a `deny` answer → a toast
 from `refusalToast()` (`REFUSED.noVerdict` when the reason names the classifier and "no
 verdict", `REFUSED.denied` otherwise) and the raw reason to `$.ui.log(…, { to: 'debug' })`
 only; else `$.ui.log` gets one line from `runLog()` - ``ran `cmd` → a ⏎ b ⏎ c`` for up to
@@ -134,14 +143,19 @@ development copy. `refreshSource()` runs first in `session.start` and again on
 reads the marketplace off the root (`<config dir>/plugins/cache/<marketplace>/<plugin>/<version>`;
 no such segment means `dev`), and a `home` copy then reads `$.settings.read({ source })`
 for `user`, `project` and `local` and asks `legacyCopies()` whether an older copy of
-`vero-runto` is still enabled under another marketplace. `foreign`, or a legacy copy,
+`vero-runto` is still enabled under another marketplace; such a copy counts only when its
+install folder exists (`$.fs.exists(cacheDirOf())`, a failed check counting as absent), so
+a settings line alone never stops the plugin. `foreign`, or a legacy copy,
 means **stopped** (`view.source`, `view.legacy`): every hook's first line is the engine's
 own behaviour - `AssistantMessage` passes through, so no buttons and no `$.tool.check`;
 no run, no copy, no submit; `session.start` registers the command and shows one toast;
 `/vero-runto` answers `stoppedMarkdown()` / `legacyMarkdown()`; and the `AbovePrompt`
-hook, otherwise `next(e)`, draws the stopped row - `stoppedBand()` with the four
-`MOVE_LABELS` buttons (`vr-move:1..4`), or `legacyBand()` with the two `REMOVE_LABELS`
-buttons (`vr-move:remove-1..2`), then `RESTART_NOTE`, then what `next(e)` drew beneath - with no ×.
+hook, otherwise `next(e)`, draws the stopped row - `stoppedBand()` with a `MOVE_LABELS`
+button per `moveSteps()` command (`vr-move:1..4`), or `legacyBand()` with a
+`REMOVE_LABELS` button per `removeSteps()` command (`vr-move:remove-1..2`), then
+`RESTART_NOTE`, then what `next(e)` drew beneath - with no ×. The old marketplace's
+removal is offered only for one named `vero…` (`isVeroMarketplace()`): any other may hold
+plugins the person uses.
 A button puts its command (`moveSteps()` / `removeSteps()`) into the prompt box with
 `$.prompt.fill({ mode: 'replace' })` for the person to press Enter on: the one fill
 VeroRunto ever makes. A draft in the box (`$.prompt.read()`) is asked about first
@@ -186,6 +200,13 @@ copy consults it, so no installed copy can opt out.
 - **The command name must be a literal** in both `$.command.register` and the
   `command.run` matcher. Through a `const`, `claude plugin validate` lists the hook as a
   gate without `.catch` instead of "answers its own command".
+- **Every hook but `session.start`, `turn.start` and `session.end` ends with a `.catch`.**
+  A hook that throws is skipped; `claude plugin validate` flags `ui.close`, `tool.call`
+  and a render that replaces the engine's drawing without one. The handler is `next(e)`
+  on the engine's own events (there it answers what the hook's own `next` settled to and
+  runs nothing twice), `{ text: TOAST.error }` for `/vero-runto`. A promise nobody awaits
+  ends in a `.catch` too: a press goes through `pressed()`, and a toast built from a read
+  that may have fallen back is never empty.
 - **`/clear` fires `session.end` (`reason: 'clear'`) and no `session.start`.** The
   conversation goes on under a new session id with the same process, state and panes.
   `session.end` resets only what belongs to the conversation; what a later hook needs

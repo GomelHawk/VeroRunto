@@ -49,7 +49,8 @@ const LIST_ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])( +)(.*)$/
 const QUOTE = /^ {0,3}>/
 const TABLE = /^ {0,3}\|/
 const WHOLE_SPAN = /^ {0,3}(`+)\s*(![^`]*?)\s*\1\s*$/
-const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f]/
+// Controls but tab and newline: C0, DEL, C1. The engine draws none of them.
+const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/
 const HEREDOC = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/
 
 type Found = { text: string; isFromBash: boolean }
@@ -67,6 +68,11 @@ export function blockHash(text: string): string {
   }
   return h.toString(16).padStart(8, '0')
 }
+
+// Characters a terminal draws as nothing or that reorder text: controls, and format
+// characters - zero-width and bidi marks among them. A command holding one could run
+// other than it reads: no Run, and Copy says so.
+export const hasHidden = (text: string) => CONTROL.test(text) || /\p{Cf}/u.test(text)
 
 // Characters, not UTF-16 units: an emoji is one.
 const charCount = (text: string) => [...text].length
